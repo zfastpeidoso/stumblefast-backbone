@@ -1,0 +1,407 @@
+import { Router, Request, Response, NextFunction } from "express";
+import mongoose from "mongoose";
+import { createHash, timingSafeEqual } from "crypto";
+import { rateLimit } from "express-rate-limit";
+import { Tournament } from "./Tournament";
+import { CreateTournament } from "./Database";
+import { Emotes, Scenes, Regions } from "./Config";
+import { GeneratePrizepoolId } from "./Extensions";
+
+// Página de administração: criar, listar e apagar torneios (substitui o antigo bot).
+// Fica em /admin e só aceita pedidos com o header x-admin-token igual ao ADMIN_TOKEN do .env.
+
+const App = Router();
+
+const Limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { xForwardedForHeader: false },
+  message: { message: "Muitas tentativas erradas. Tente de novo em 15 minutos." },
+});
+
+function Hash(Value: string): Buffer {
+  return createHash("sha256").update(Value).digest();
+}
+
+function Auth(Req: Request, Res: Response, Next: NextFunction) {
+  const Clean = (V: string) => V.trim().replace(/^["']|["']$/g, "");
+  const Expected = Clean(process.env.ADMIN_TOKEN || "");
+  if (!Expected) {
+    return Res.status(503).json({ message: "ADMIN_TOKEN não está configurado no servidor." });
+  }
+  const Given = Clean(String(Req.headers["x-admin-token"] || ""));
+  if (!timingSafeEqual(Hash(Given), Hash(Expected))) {
+    return Res.status(401).json({ message: "Token errado." });
+  }
+  Next();
+}
+
+function ToInt(Value: unknown, Default: number): number {
+  const N = Number(Value);
+  return Number.isFinite(N) ? Math.floor(N) : Default;
+}
+
+function ParseEmotes(Input: string): number[] {
+  return Input.split(",")
+    .map((E) => {
+      const Trimmed = E.trim();
+      const Id = Emotes[Trimmed as keyof typeof Emotes];
+      if (Id !== undefined) return Id as number;
+      const Parsed = parseInt(Trimmed);
+      return isNaN(Parsed) ? null : Parsed;
+    })
+    .filter((Id): Id is number => Id !== null);
+}
+
+const PHASE_TYPES: Record<string, number> = { arena: 1, bracket: 2, roundrobin: 3 };
+
+App.get("/", (_Req, Res) => {
+  Res.type("html").send(PAGE);
+});
+
+App.get("/options", (_Req, Res) => {
+  Res.json({
+    regions: Object.keys(Regions).map((name) => ({ name, value: Regions[name as keyof typeof Regions] })),
+    maps: Object.keys(Scenes),
+  });
+});
+
+// Imagens dos torneios: ficam no MongoDB porque o disco do Render é apagado a cada deploy.
+const AdminImage =
+  mongoose.models.AdminImage ||
+  mongoose.model("AdminImage", new mongoose.Schema({ Type: String, Data: Buffer }));
+
+App.post("/upload", Limiter, Auth, async (Req: Request, Res: Response) => {
+  try {
+    const M = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(String((Req.body || {}).data || ""));
+    if (!M) return Res.status(400).json({ message: "Imagem inválida (use PNG ou JPG)." });
+    const Saved = await AdminImage.create({ Type: M[1], Data: Buffer.from(M[2], "base64") });
+    const Proto = String(Req.headers["x-forwarded-proto"] || Req.protocol).split(",")[0];
+    const Ext = M[1] === "image/png" ? "png" : "jpg";
+    Res.json({ url: `${Proto}://${Req.get("host")}/admin/img/${Saved._id}.${Ext}` });
+  } catch (Err) {
+    console.error("admin upload error:", Err);
+    Res.status(500).json({ message: "Erro ao enviar imagem: " + (Err as Error).message });
+  }
+});
+
+// Sem token: o jogo precisa baixar a imagem.
+App.get("/img/:file", async (Req: Request, Res: Response) => {
+  try {
+    const Img: any = await AdminImage.findById(String(Req.params.file).split(".")[0]);
+    if (!Img) return Res.status(404).end();
+    Res.type(Img.Type).set("Cache-Control", "public, max-age=31536000").send(Img.Data);
+  } catch {
+    Res.status(404).end();
+  }
+});
+
+App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
+  try {
+    const B = Req.body || {};
+
+    const Name = String(B.name || "").trim();
+    if (!Name) return Res.status(400).json({ message: "Falta o nome do torneio." });
+
+    const Max = ToInt(B.players, 0);
+    if (Max < 2) return Res.status(400).json({ message: "Vagas precisa ser 2 ou mais." });
+
+    const StartMinutes = ToInt(B.start, -1);
+    if (StartMinutes < 0) return Res.status(400).json({ message: "Minutos para começar inválido." });
+
+    const Region = String(B.region || "");
+    if (!Object.values(Regions).includes(Region as Regions)) {
+      return Res.status(400).json({ message: "Região inválida." });
+    }
+
+    const TypeStr = String(B.type || "");
+    const PhaseType = PHASE_TYPES[TypeStr];
+    if (!PhaseType) return Res.status(400).json({ message: "Tipo inválido (arena, bracket ou roundrobin)." });
+
+    const Rounds = ToInt(B.rounds, 0);
+    if (Rounds < 1) return Res.status(400).json({ message: "Rodadas precisa ser 1 ou mais." });
+
+    const Party = Math.max(1, ToInt(B.party, 2));
+    const Fee = Math.max(0, ToInt(B.fee, 0));
+    const MaxTeams = Math.max(1, ToInt(B.maxTeams, 200));
+
+    const Color = String(B.color || "#daef20");
+    if (!/^#[0-9a-fA-F]{6}$/.test(Color)) return Res.status(400).json({ message: "Cor inválida (use #RRGGBB)." });
+
+    const MapsInput: string[] = Array.isArray(B.maps) ? B.maps.map((M: unknown) => String(M)) : [];
+    const Maps = (MapsInput.length ? MapsInput : ["Block Dash"])
+      .map((M) => M.trim())
+      .filter(Boolean)
+      .map((M) => Scenes[M as keyof typeof Scenes] || M);
+
+    let DisabledEmotes: number[] = [];
+    const Preset = String(B.emotePreset || "");
+    if (Preset === "-1" || Preset === "-2") {
+      DisabledEmotes = [parseInt(Preset)];
+    } else if (B.disabledEmotes) {
+      DisabledEmotes = ParseEmotes(String(B.disabledEmotes));
+    }
+
+    const Id = Date.now().toString();
+    const StartTime = new Date(Date.now() + StartMinutes * 60000);
+
+    await CreateTournament({
+      CurrentInvites: 0,
+      MaxInvites: Max,
+      TournamentId: Id,
+      TournamentName: Name,
+      TournamentImage: String(B.image || ""),
+      TournamentColor: Color,
+      StartTime,
+      SignupStart: new Date(),
+      EntryFee: Fee,
+      PrizepoolId: GeneratePrizepoolId().toString(),
+      PartySize: Party,
+      Status: 1,
+      TournamentType: 1,
+      Phases: [
+        {
+          PhaseType,
+          IsPhase: PhaseType === 3,
+          RoundCount: Rounds,
+          MaxTeams,
+          GroupCount: 1,
+          Maps,
+        },
+      ],
+      Region,
+      RoundCount: Rounds,
+      CurrentPhaseId: 0,
+      MinPlayersPerMatch: 2,
+      MaxPlayersPerMatch: 2,
+      Properties: {
+        IsInvitationOnly: Boolean(B.invite),
+        InvitedIds: [],
+        DisabledEmotes,
+        AdminIds: [],
+        StreamURL: "",
+      },
+    });
+
+    Res.json({ ok: true, id: Id, name: Name });
+  } catch (Err) {
+    console.error("admin create error:", Err);
+    Res.status(500).json({ message: "Erro ao criar: " + (Err as Error).message });
+  }
+});
+
+App.post("/list", Limiter, Auth, async (_Req: Request, Res: Response) => {
+  try {
+    const Tours = await Tournament.find({}).sort({ StartTime: -1 }).limit(30);
+    Res.json({
+      tournaments: Tours.map((T) => ({
+        id: T.TournamentId,
+        name: T.TournamentName,
+        status: T.Status,
+        startTime: T.StartTime,
+        players: `${T.CurrentInvites}/${T.MaxInvites}`,
+        region: T.Region,
+      })),
+    });
+  } catch (Err) {
+    console.error("admin list error:", Err);
+    Res.status(500).json({ message: "Erro ao listar: " + (Err as Error).message });
+  }
+});
+
+App.post("/delete", Limiter, Auth, async (Req: Request, Res: Response) => {
+  try {
+    const Id = String((Req.body || {}).id || "");
+    if (!Id) return Res.status(400).json({ message: "Falta o id." });
+    const Result = await Tournament.deleteOne({ TournamentId: Id });
+    if (Result.deletedCount === 0) return Res.status(404).json({ message: "Torneio não encontrado." });
+    Res.json({ ok: true });
+  } catch (Err) {
+    console.error("admin delete error:", Err);
+    Res.status(500).json({ message: "Erro ao apagar: " + (Err as Error).message });
+  }
+});
+
+const PAGE = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin de torneios</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: #14161c; color: #eceef3; max-width: 560px; margin-inline: auto; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  label { display: block; font-size: 13px; color: #aab0bf; margin: 10px 0 4px; }
+  input, select, button { width: 100%; padding: 11px; font-size: 16px; border-radius: 8px; border: 1px solid #323744; background: #1d212b; color: #eceef3; }
+  select[multiple] { height: 140px; }
+  input[type=checkbox] { width: auto; margin-right: 8px; }
+  .row { display: flex; gap: 8px; }
+  .row > div { flex: 1; }
+  button { background: #daef20; color: #111; font-weight: 700; border: 0; margin-top: 16px; }
+  button.small { width: auto; margin: 0; padding: 6px 10px; font-size: 13px; background: #ff5d5d; color: #fff; }
+  #msg { margin-top: 12px; padding: 10px; border-radius: 8px; display: none; }
+  #msg.ok { display: block; background: #1f3a26; }
+  #msg.err { display: block; background: #44222a; }
+  .t { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid #2a2f3b; font-size: 14px; }
+  .t span { color: #aab0bf; font-size: 12px; display: block; }
+  .hint { font-size: 12px; color: #8b92a3; }
+</style>
+</head>
+<body>
+<h1>Admin de torneios</h1>
+
+<label for="token">Token de administrador (ADMIN_TOKEN)</label>
+<input id="token" type="password" autocomplete="off" placeholder="cole o token aqui">
+
+<form id="f">
+  <h2>Criar torneio</h2>
+
+  <label for="name">Nome</label>
+  <input id="name" required maxlength="80">
+
+  <div class="row">
+    <div><label for="players">Vagas</label><input id="players" type="number" min="2" value="32" required></div>
+    <div><label for="start">Começa em (min)</label><input id="start" type="number" min="0" value="30" required></div>
+  </div>
+
+  <div class="row">
+    <div><label for="region">Região</label><select id="region"></select></div>
+    <div>
+      <label for="type">Tipo</label>
+      <select id="type">
+        <option value="roundrobin">roundrobin</option>
+        <option value="bracket">bracket</option>
+        <option value="arena">arena</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="row">
+    <div><label for="rounds">Rodadas</label><input id="rounds" type="number" min="1" value="3" required></div>
+    <div><label for="party">Time (jogadores)</label><input id="party" type="number" min="1" value="1"></div>
+    <div><label for="fee">Taxa</label><input id="fee" type="number" min="0" value="0"></div>
+  </div>
+
+  <label for="maps">Mapas (toque para marcar vários; vazio = Block Dash)</label>
+  <select id="maps" multiple></select>
+
+  <label for="emotepreset">Emotes</label>
+  <select id="emotepreset">
+    <option value="">Todos liberados</option>
+    <option value="-2">Só soco (Punch Only)</option>
+    <option value="-1">Sem emotes especiais</option>
+  </select>
+
+  <label for="disabledemotes">Emotes bloqueados (nomes separados por vírgula, opcional)</label>
+  <input id="disabledemotes" placeholder="Punch, Kick">
+
+  <label for="image">Imagem (link, opcional)</label>
+  <input id="image" type="url" placeholder="https://...">
+
+  <div class="row">
+    <div><label for="color">Cor</label><input id="color" type="color" value="#daef20"></div>
+    <div><label>&nbsp;</label><label style="margin:0;padding-top:12px"><input id="invite" type="checkbox">Só por convite</label></div>
+  </div>
+
+  <button type="submit">Criar torneio</button>
+</form>
+
+<div id="msg"></div>
+
+<h2>Torneios (últimos 30)</h2>
+<button type="button" id="reload" style="margin-top:0">Atualizar lista</button>
+<div id="list"></div>
+
+<script>
+var $ = function (i) { return document.getElementById(i); };
+var tk = $('token');
+try { tk.value = sessionStorage.getItem('admtk') || ''; } catch (e) {}
+
+function headers() {
+  try { sessionStorage.setItem('admtk', tk.value); } catch (e) {}
+  return { 'Content-Type': 'application/json', 'x-admin-token': tk.value };
+}
+function say(text, ok) {
+  var m = $('msg');
+  m.textContent = text;
+  m.className = ok ? 'ok' : 'err';
+}
+function api(path, body) {
+  return fetch('/admin/' + path, { method: 'POST', headers: headers(), body: JSON.stringify(body || {}) })
+    .then(function (r) {
+      return r.json().then(function (j) {
+        if (!r.ok) throw new Error(j.message || ('Erro ' + r.status));
+        return j;
+      });
+    });
+}
+
+fetch('/admin/options').then(function (r) { return r.json(); }).then(function (o) {
+  o.regions.forEach(function (x) {
+    var op = document.createElement('option');
+    op.value = x.value; op.textContent = x.name + ' (' + x.value + ')';
+    $('region').appendChild(op);
+  });
+  o.maps.forEach(function (m) {
+    var op = document.createElement('option');
+    op.value = m; op.textContent = m;
+    $('maps').appendChild(op);
+  });
+});
+
+var STATUS = { 1: 'aberto', 2: 'fechado', 5: 'rodando' };
+
+function load() {
+  return api('list').then(function (j) {
+    var box = $('list');
+    box.textContent = '';
+    if (!j.tournaments.length) { box.textContent = 'Nenhum torneio.'; return; }
+    j.tournaments.forEach(function (t) {
+      var row = document.createElement('div'); row.className = 't';
+      var info = document.createElement('div');
+      info.textContent = t.name + ' [' + (STATUS[t.status] || 'encerrado') + ']';
+      var sub = document.createElement('span');
+      sub.textContent = 'id ' + t.id + ' | ' + t.players + ' | ' + t.region + ' | ' + new Date(t.startTime).toLocaleString();
+      info.appendChild(sub);
+      var del = document.createElement('button');
+      del.type = 'button'; del.className = 'small'; del.textContent = 'Apagar';
+      del.onclick = function () {
+        if (!confirm('Apagar "' + t.name + '"?')) return;
+        api('delete', { id: t.id }).then(function () { say('Apagado.', true); load(); })
+          .catch(function (er) { say(er.message, false); });
+      };
+      row.appendChild(info); row.appendChild(del);
+      box.appendChild(row);
+    });
+  }).catch(function (er) { say(er.message, false); });
+}
+
+$('reload').onclick = load;
+
+$('f').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var maps = [].filter.call($('maps').options, function (o) { return o.selected; })
+    .map(function (o) { return o.value; });
+  api('create', {
+    name: $('name').value, players: +$('players').value, start: +$('start').value,
+    region: $('region').value, type: $('type').value, rounds: +$('rounds').value,
+    party: +$('party').value, fee: +$('fee').value, maps: maps,
+    emotePreset: $('emotepreset').value, disabledEmotes: $('disabledemotes').value,
+    image: $('image').value, color: $('color').value, invite: $('invite').checked
+  }).then(function (j) { say('Criado! ID: ' + j.id, true); load(); })
+    .catch(function (er) { say(er.message, false); });
+});
+</script>
+</body>
+</html>`;
+
+export default {
+  App,
+  DefaultAPI: "/admin",
+};
