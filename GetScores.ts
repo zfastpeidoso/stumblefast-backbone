@@ -389,7 +389,7 @@ export async function GetScores(
       }
     }
 
-    if (IsFinalPhase && IsTournamentEnded) {
+    if (IsFinalPhase && IsTournamentEnded && !TournamentDoc.ForcedWinner) {
       const ProcessedFinalPlace = new Set<string>();
 
       for (const Score of Scores) {

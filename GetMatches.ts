@@ -880,7 +880,7 @@ async function QualifyFromBracket(User: IBackboneUser, Tournament: ITournament):
 
     if (Winners.length > 0) {
       await Tournament.updateOne(
-        { TournamentId: Tournament.TournamentId },
+        { TournamentId: Tournament.TournamentId, ForcedWinner: { $ne: true } },
         { $addToSet: { Winners: { $each: Winners } }, $set: { Status: TournamentStatus.Finished } }
       );
     }

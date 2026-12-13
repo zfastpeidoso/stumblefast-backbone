@@ -886,7 +886,7 @@ export async function QualifyPhase(User: IBackboneUser, Tournament: ITournament)
 
         if (TourWinners.length > 0) {
           await Tournament.updateOne(
-            { TournamentId: Tournament.TournamentId },
+            { TournamentId: Tournament.TournamentId, ForcedWinner: { $ne: true } },
             { $addToSet: { Winners: { $each: TourWinners } }, $set: { Status: TournamentStatus.Finished } }
           );
         }

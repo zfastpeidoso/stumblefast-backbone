@@ -3,6 +3,10 @@ import mongoose from "mongoose";
 import { createHash, timingSafeEqual } from "crypto";
 import { rateLimit } from "express-rate-limit";
 import { Tournament } from "./Tournament";
+import { BackboneUser } from "./BackboneUser";
+import { Match } from "./Matches";
+import { TournamentMatchStatus, TournamentStatus } from "./Config";
+import { GetAllPartyMembers } from "./Phase";
 import { CreateTournament } from "./Database";
 import { Emotes, Scenes, Regions } from "./Config";
 import { GeneratePrizepoolId } from "./Extensions";
@@ -204,11 +208,62 @@ App.post("/list", Limiter, Auth, async (_Req: Request, Res: Response) => {
         startTime: T.StartTime,
         players: `${T.CurrentInvites}/${T.MaxInvites}`,
         region: T.Region,
+        winners: (T.Winners || []).map((W) => W.nick),
       })),
     });
   } catch (Err) {
     console.error("admin list error:", Err);
     Res.status(500).json({ message: "Erro ao listar: " + (Err as Error).message });
+  }
+});
+
+App.post("/players", Limiter, Auth, async (Req: Request, Res: Response) => {
+  try {
+    const Id = String((Req.body || {}).id || "");
+    if (!/^\d+$/.test(Id)) return Res.status(400).json({ message: "Id inválido." });
+    const Users = await BackboneUser.find({ [`Tournaments.${Id}.SignedUp`]: true })
+      .select("UserId Username")
+      .lean();
+    Res.json({ players: Users.map((U) => ({ userId: U.UserId, nick: U.Username })) });
+  } catch (Err) {
+    console.error("admin players error:", Err);
+    Res.status(500).json({ message: "Erro ao buscar jogadores: " + (Err as Error).message });
+  }
+});
+
+// Encerra o torneio na hora com o vencedor escolhido (o time inteiro vence junto).
+App.post("/winner", Limiter, Auth, async (Req: Request, Res: Response) => {
+  try {
+    const Id = String((Req.body || {}).id || "");
+    const UserId = String((Req.body || {}).userId || "");
+    if (!/^\d+$/.test(Id) || !UserId) return Res.status(400).json({ message: "Falta o torneio ou o jogador." });
+
+    const Key = `Tournaments.${Id}`;
+    const Signed = await BackboneUser.exists({ UserId, [`${Key}.SignedUp`]: true });
+    if (!Signed) return Res.status(404).json({ message: "Esse jogador não está inscrito no torneio." });
+
+    const Ids = Array.from(await GetAllPartyMembers(UserId, Id));
+    const Users = await BackboneUser.find({ UserId: { $in: Ids } }).select("UserId Username").lean();
+    const Winners = Users.map((U) => ({ nick: U.Username, userId: U.UserId }));
+
+    const Updated = await Tournament.updateOne(
+      { TournamentId: Id, Status: { $nin: [TournamentStatus.Finished, TournamentStatus.Canceled] } },
+      { $set: { Winners, ForcedWinner: true, Status: TournamentStatus.Finished } }
+    );
+    if (Updated.matchedCount === 0) {
+      return Res.status(409).json({ message: "Torneio não encontrado ou já encerrado." });
+    }
+
+    // Fecha as partidas em aberto. O deadline novo mantém o torneio visível por uns 45 min.
+    await Match.updateMany({ tournamentid: Id }, { $set: { status: TournamentMatchStatus.Closed, deadline: new Date() } });
+    await BackboneUser.updateMany({ [Key]: { $exists: true } }, { $set: { [`${Key}.UserMatch`]: null, [`${Key}.FinalPlace`]: 2 } });
+    await BackboneUser.updateMany({ UserId: { $in: Ids }, [Key]: { $exists: true } }, { $set: { [`${Key}.FinalPlace`]: 1 } });
+    await BackboneUser.updateMany({ UserId: { $in: Ids } }, { $inc: { TournamentsWon: 1 } });
+
+    Res.json({ ok: true, winners: Winners.map((W) => W.nick) });
+  } catch (Err) {
+    console.error("admin winner error:", Err);
+    Res.status(500).json({ message: "Erro ao definir vencedor: " + (Err as Error).message });
   }
 });
 

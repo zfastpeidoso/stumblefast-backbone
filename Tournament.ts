@@ -53,6 +53,7 @@ export interface ITournament extends Document {
   Properties: Properties;
   Prizes?: Prize[];
   Winners?: Winner[];
+  ForcedWinner?: boolean;
 }
 
 const TournamentSchema = new Schema<ITournament>({
@@ -100,6 +101,7 @@ const TournamentSchema = new Schema<ITournament>({
       amount: { type: Number, required: true },
     },
   ],
+  ForcedWinner: { type: Boolean, default: false },
   Winners: [
     {
       nick: { type: String, required: true },
