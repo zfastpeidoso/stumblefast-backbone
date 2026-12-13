@@ -179,7 +179,7 @@ async function Start() {
       CurrentInvites: 0,
       MaxInvites: 4,
       TournamentId: TourId,
-      TournamentName: "Test Tournament 1v1 - EU",
+      TournamentName: "Test Tournament 1v1 - SA",
       TournamentImage: "",
       TournamentColor: "#fc0303",
       StartTime: StartTime,
@@ -198,7 +198,7 @@ async function Start() {
           Maps: [Scenes["Block Dash Legendary"]],
         },
       ],
-      Region: "eu",
+      Region: "sa",
       RoundCount: 2,
       CurrentPhaseId: 0,
       Properties: {

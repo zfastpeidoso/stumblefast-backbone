@@ -65,7 +65,8 @@ App.post("/userGet", ValidateHeaders(UserGetSchema), ValidateBody(UserBodySchema
     id: User.UserId.toString(),
     lastname: null,
     lastsync: req.body.lastSync || new Date().toISOString(),
-    properties: [],
+    // o jogo so deixa clicar em Play se existir "minimum_version"
+    properties: [{ "@name": "minimum_version", "@value": "0.0" }],
     logins: [
       {
         platformId: User.UserId.toString(),

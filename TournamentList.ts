@@ -141,7 +141,8 @@ export async function GetTournamentList(MaxResults: number, Page: number, Access
 
     const TournamentData = {
       id: Tour.TournamentId,
-      type: Tour.TournamentType,
+      // 1 = premium (o jogo mostra so 1); 0 = normal (mostra varios)
+      type: 0,
       status: Status,
       tournamenttime: Starts.toISOString(),
       cashStatus: 0,
