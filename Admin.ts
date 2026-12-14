@@ -60,8 +60,6 @@ function ParseEmotes(Input: string): number[] {
     .filter((Id): Id is number => Id !== null);
 }
 
-const PHASE_TYPES: Record<string, number> = { arena: 1, bracket: 2, roundrobin: 3 };
-
 App.get("/", (_Req, Res) => {
   Res.type("html").send(PAGE);
 });
@@ -121,16 +119,32 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       return Res.status(400).json({ message: "Região inválida." });
     }
 
-    const TypeStr = String(B.type || "");
-    const PhaseType = PHASE_TYPES[TypeStr];
-    if (!PhaseType) return Res.status(400).json({ message: "Tipo inválido (arena, bracket ou roundrobin)." });
-
-    const Rounds = ToInt(B.rounds, 0);
-    if (Rounds < 1) return Res.status(400).json({ message: "Rodadas precisa ser 1 ou mais." });
-
     const Party = Math.max(1, ToInt(B.party, 2));
     const Fee = Math.max(0, ToInt(B.fee, 0));
     const MaxTeams = Math.max(1, ToInt(B.maxTeams, 200));
+
+    // Fases na ordem enviada; o bracket só pode ser a última.
+    const Input: any[] = Array.isArray(B.phases)
+      ? B.phases.slice(0, 6)
+      : [{ type: B.type === "bracket" ? "bracket" : "phase", rounds: B.rounds }];
+    if (!Input.length) return Res.status(400).json({ message: "Adicione uma fase ou um bracket." });
+    let Teams = Math.min(MaxTeams, Math.ceil(Max / Party));
+    const Stages: { PhaseType: number; IsPhase: boolean; RoundCount: number; MaxTeams: number }[] = [];
+    for (let I = 0; I < Input.length; I++) {
+      const Bracket = Input[I]?.type === "bracket";
+      if (Bracket && I !== Input.length - 1) return Res.status(400).json({ message: "O bracket precisa ser o último." });
+      if (I > 0) {
+        const Next = ToInt(Input[I]?.teams, 0);
+        if (Next < 2 || Next > Teams) {
+          return Res.status(400).json({ message: `Etapa ${I + 1}: times precisa ser de 2 até ${Teams}.` });
+        }
+        Teams = Next;
+      }
+      const RoundCount = Bracket ? Math.max(1, Math.ceil(Math.log2(Teams))) : ToInt(Input[I]?.rounds, 0);
+      if (RoundCount < 1) return Res.status(400).json({ message: `Etapa ${I + 1}: rodadas precisa ser 1 ou mais.` });
+      Stages.push({ PhaseType: Bracket ? 2 : 3, IsPhase: !Bracket, RoundCount, MaxTeams: Teams });
+    }
+    const Rounds = Math.max(...Stages.map((S) => S.RoundCount));
 
     const Color = String(B.color || "#daef20");
     if (!/^#[0-9a-fA-F]{6}$/.test(Color)) return Res.status(400).json({ message: "Cor inválida (use #RRGGBB)." });
@@ -170,16 +184,7 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       PartySize: Party,
       Status: 1,
       TournamentType: 1,
-      Phases: [
-        {
-          PhaseType,
-          IsPhase: PhaseType === 3,
-          RoundCount: Rounds,
-          MaxTeams,
-          GroupCount: 1,
-          Maps,
-        },
-      ],
+      Phases: Stages.map((S) => ({ ...S, GroupCount: 1, Maps })),
       Region,
       RoundCount: Rounds,
       CurrentPhaseId: 0,
