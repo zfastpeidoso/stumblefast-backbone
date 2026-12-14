@@ -76,6 +76,117 @@ const AdminImage =
   mongoose.models.AdminImage ||
   mongoose.model("AdminImage", new mongoose.Schema({ Type: String, Data: Buffer }));
 
+// Avisos do Discord: configure DISCORD_TOURNAMENT_WEBHOOK apenas nas variáveis do Render.
+// A URL secreta nunca é enviada ao navegador nem gravada no banco.
+const DiscordNotice =
+  mongoose.models.DiscordTournamentNotice ||
+  mongoose.model("DiscordTournamentNotice", new mongoose.Schema({
+    TournamentId: { type: String, unique: true, index: true },
+    MessageId: String,
+    MapNames: [String],
+    AllowedEmotes: String,
+  }, { timestamps: true }));
+
+const SpecialEmoteIds = [8, 124, 13, 123, 9, 85, 55, 122, 155, 156, 174, 217, 218, 234, 239, 240, 254];
+
+function AllowedSpecialEmotes(Preset: string, Disabled: number[]): string {
+  if (Preset === "-1" || Preset === "-2") return "nenhum emote especial";
+  const Allowed = SpecialEmoteIds.filter((Id) => {
+    if (Preset === "banana") return Id === 55 || Id === 122;
+    return !Disabled.includes(Id);
+  });
+  return Allowed.length
+    ? Allowed.map((Id) => String((Emotes as any)[Id] || Id)).join(", ").slice(0, 1000)
+    : "nenhum emote especial";
+}
+
+function DiscordEmbed(T: any, Notice: any) {
+  const Start = new Date(T.StartTime);
+  const WinnerNames = (T.Winners || []).map((W: any) => W.nick).filter(Boolean);
+  const ColorText = String(T.TournamentColor || "#5865F2").replace("#", "");
+  const Color = /^[0-9A-Fa-f]{6}$/.test(ColorText) ? parseInt(ColorText, 16) : 0x5865F2;
+  const Embed: any = {
+    title: String(T.TournamentName || "torneio").slice(0, 256),
+    color: Color,
+    fields: [
+      { name: "vagas", value: `${Number(T.CurrentInvites || 0)}/${Number(T.MaxInvites || 0)}`, inline: true },
+      { name: "emotes permitidos", value: String(Notice.AllowedEmotes || "não informado").slice(0, 1024), inline: false },
+      { name: "mapa(s)", value: (Notice.MapNames || []).join(", ").slice(0, 1024) || "Block Dash", inline: true },
+      { name: "horário", value: Number.isNaN(Start.getTime()) ? "não informado" : Start.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" }), inline: true },
+      { name: "vencedor", value: WinnerNames.length ? WinnerNames.join(", ").slice(0, 1024) : "a definir", inline: false },
+    ],
+    footer: { text: `stumble fast tournaments • id ${T.TournamentId}` },
+  };
+  if (T.TournamentImage) Embed.image = { url: String(T.TournamentImage).slice(0, 1000) };
+  return Embed;
+}
+
+async function UpdateDiscordNotice(TournamentId: string) {
+  const Webhook = String(process.env.DISCORD_TOURNAMENT_WEBHOOK || "").trim();
+  if (!/^https:\/\/discord\.com\/api\/webhooks\/\d+\/[^/]+$/.test(Webhook)) return;
+  const Notice: any = await DiscordNotice.findOne({ TournamentId });
+  if (!Notice?.MessageId) return;
+  const T: any = await Tournament.findOne({ TournamentId });
+  if (!T) return;
+  const Url = `${Webhook}/messages/${Notice.MessageId}`;
+  const Result = await fetch(Url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+        content: "<@&1567328258167677089>",
+        embeds: [DiscordEmbed(T, Notice)],
+        allowed_mentions: { parse: [], roles: ["1567328258167677089"] },
+      }),
+  });
+  if (!Result.ok) console.error("discord tournament update error:", Result.status, await Result.text());
+}
+
+async function CreateDiscordNotice(TournamentId: string, MapNames: string[], AllowedEmotes: string) {
+  const Webhook = String(process.env.DISCORD_TOURNAMENT_WEBHOOK || "").trim();
+  if (!/^https:\/\/discord\.com\/api\/webhooks\/\d+\/[^/]+$/.test(Webhook)) return;
+  try {
+    const T: any = await Tournament.findOne({ TournamentId });
+    if (!T) return;
+    const Notice: any = await DiscordNotice.findOneAndUpdate(
+      { TournamentId },
+      { $set: { MapNames, AllowedEmotes } },
+      { upsert: true, new: true }
+    );
+    const Result = await fetch(`${Webhook}?wait=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ embeds: [DiscordEmbed(T, Notice)] }),
+    });
+    if (!Result.ok) {
+      console.error("discord tournament create error:", Result.status, await Result.text());
+      return;
+    }
+    const Message = await Result.json() as any;
+    if (Message?.id) {
+      Notice.MessageId = String(Message.id);
+      await Notice.save();
+    }
+  } catch (Err) {
+    console.error("discord tournament notice error:", Err);
+  }
+}
+
+// Atualiza vagas e vencedor no mesmo embed, sem criar mensagens repetidas.
+let DiscordSyncBusy = false;
+setInterval(async () => {
+  if (DiscordSyncBusy || !process.env.DISCORD_TOURNAMENT_WEBHOOK) return;
+  DiscordSyncBusy = true;
+  try {
+    const Notices: any[] = await DiscordNotice.find({ MessageId: { $exists: true, $ne: "" } }).limit(100);
+    for (const Notice of Notices) await UpdateDiscordNotice(String(Notice.TournamentId));
+  } catch (Err) {
+    console.error("discord tournament sync error:", Err);
+  } finally {
+    DiscordSyncBusy = false;
+  }
+}, 30000);
+
+
 App.post("/upload", Limiter, Auth, async (Req: Request, Res: Response) => {
   try {
     const M = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(String((Req.body || {}).data || ""));
@@ -206,6 +317,9 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       );
     }
 
+    const EmoteSummary = AllowedSpecialEmotes(Preset, DisabledEmotes);
+    await CreateDiscordNotice(Id, MapsInput.length ? MapsInput : ["Block Dash"], EmoteSummary);
+
     Res.json({ ok: true, id: Id, name: Name });
   } catch (Err) {
     console.error("admin create error:", Err);
@@ -278,6 +392,7 @@ App.post("/winner", Limiter, Auth, async (Req: Request, Res: Response) => {
     await BackboneUser.updateMany({ UserId: { $in: Ids }, [Key]: { $exists: true } }, { $set: { [`${Key}.FinalPlace`]: 1 } });
     await BackboneUser.updateMany({ UserId: { $in: Ids } }, { $inc: { TournamentsWon: 1 } });
 
+    await UpdateDiscordNotice(Id);
     Res.json({ ok: true, winners: Winners.map((W) => W.nick) });
   } catch (Err) {
     console.error("admin winner error:", Err);
