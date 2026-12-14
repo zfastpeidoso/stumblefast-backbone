@@ -48,16 +48,28 @@ function ToInt(Value: unknown, Default: number): number {
   return Number.isFinite(N) ? Math.floor(N) : Default;
 }
 
-function ParseEmotes(Input: string): number[] {
-  return Input.split(",")
-    .map((E) => {
-      const Trimmed = E.trim();
-      const Id = Emotes[Trimmed as keyof typeof Emotes];
-      if (Id !== undefined) return Id as number;
-      const Parsed = parseInt(Trimmed);
-      return isNaN(Parsed) ? null : Parsed;
-    })
-    .filter((Id): Id is number => Id !== null);
+// Converte um nome ("Punch") ou número ("8") em id de emote; qualquer outra coisa vira null.
+function EmoteId(Name: string): number | null {
+  const Trimmed = Name.trim();
+  if (!Trimmed) return null;
+  if (/^-?\d+$/.test(Trimmed)) return parseInt(Trimmed, 10);
+  const Table: any = Emotes;
+  if (typeof Table[Trimmed] === "number") return Table[Trimmed];
+  const Lower = Trimmed.toLowerCase();
+  if (Array.isArray(Table)) {
+    const I = Table.findIndex((N: unknown) => typeof N === "string" && N.toLowerCase() === Lower);
+    return I >= 0 ? I : null;
+  }
+  const Key = Object.keys(Table).find((K) => K.toLowerCase() === Lower && typeof Table[K] === "number");
+  return Key !== undefined ? Table[Key] : null;
+}
+
+// Aceita "Punch, Kick, 8" ou uma lista; só devolve números inteiros (o banco rejeita o resto).
+function ParseEmotes(Input: unknown): number[] {
+  const Items: unknown[] = Array.isArray(Input) ? Input : String(Input ?? "").split(",");
+  return Items
+    .map((I) => (typeof I === "number" ? I : EmoteId(String(I))))
+    .filter((Id): Id is number => Id !== null && Number.isInteger(Id));
 }
 
 App.get("/", (_Req, Res) => {
@@ -358,7 +370,7 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
     if (Preset === "-1" || Preset === "-2") {
       DisabledEmotes = [parseInt(Preset)];
     } else if (B.disabledEmotes) {
-      DisabledEmotes = ParseEmotes(String(B.disabledEmotes));
+      DisabledEmotes = ParseEmotes(B.disabledEmotes);
     }
 
     const PrizeText = String(B.prizeText || "").replace(/[<>]/g, "").trim().slice(0, 16);
