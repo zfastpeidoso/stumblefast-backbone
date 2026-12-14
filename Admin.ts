@@ -149,6 +149,10 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       DisabledEmotes = ParseEmotes(String(B.disabledEmotes));
     }
 
+    const PrizeText = String(B.prizeText || "").replace(/[<>]/g, "").trim().slice(0, 16);
+    const PrizeColor = String(B.prizeColor || "#FFFF00").toUpperCase();
+    if (!/^#[0-9A-F]{6}$/.test(PrizeColor)) return Res.status(400).json({ message: "Cor do prêmio inválida." });
+
     const Id = Date.now().toString();
     const StartTime = new Date(Date.now() + StartMinutes * 60000);
 
@@ -190,6 +194,13 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       },
     });
 
+    if (PrizeText) {
+      await Tournament.updateOne(
+        { TournamentId: Id },
+        { $set: { PrizeTag: { Text: PrizeText, Color: PrizeColor, Small: Boolean(B.prizeSmall) } } }
+      );
+    }
+
     Res.json({ ok: true, id: Id, name: Name });
   } catch (Err) {
     console.error("admin create error:", Err);
@@ -209,6 +220,8 @@ App.post("/list", Limiter, Auth, async (_Req: Request, Res: Response) => {
         players: `${T.CurrentInvites}/${T.MaxInvites}`,
         region: T.Region,
         winners: (T.Winners || []).map((W) => W.nick),
+        prize: T.PrizeTag?.Text || "",
+        prizeDelivered: Boolean(T.PrizeDelivered),
       })),
     });
   } catch (Err) {

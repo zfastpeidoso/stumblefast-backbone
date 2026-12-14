@@ -13,6 +13,7 @@ import { Qualify } from "./GetMatches";
 import { Tournament } from "./Tournament";
 import { BackboneUser } from "./BackboneUser";
 import { StartLoop } from "./Resolving";
+import { StartPrizeLoop } from "./Prize";
 import { EncryptResponse } from "./Middleware";
 import { TournamentScheduler } from "./Scheduler";
 import { TournamentCleaner } from "./Deleter";
@@ -165,6 +166,7 @@ async function Start() {
   App.listen(PORT, () => {
     const [Start, End] = MakeGradient();
     StartLoop();
+    StartPrizeLoop();
     msg(
       `${toGradient(PROJECT_NAME, Start, End)} running on port ${magenta(PORT.toString())} ${
         IS_DEBUG ? red("(debug)") : ""
@@ -179,7 +181,7 @@ async function Start() {
       CurrentInvites: 0,
       MaxInvites: 4,
       TournamentId: TourId,
-      TournamentName: "Test Tournament 1v1 - SA",
+      TournamentName: "Test Tournament 1v1 - EU",
       TournamentImage: "",
       TournamentColor: "#fc0303",
       StartTime: StartTime,
@@ -198,7 +200,7 @@ async function Start() {
           Maps: [Scenes["Block Dash Legendary"]],
         },
       ],
-      Region: "sa",
+      Region: "eu",
       RoundCount: 2,
       CurrentPhaseId: 0,
       Properties: {

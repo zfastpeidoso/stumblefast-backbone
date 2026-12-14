@@ -54,6 +54,8 @@ export interface ITournament extends Document {
   Prizes?: Prize[];
   Winners?: Winner[];
   ForcedWinner?: boolean;
+  PrizeTag?: { Text: string; Color: string; Small: boolean };
+  PrizeDelivered?: boolean;
 }
 
 const TournamentSchema = new Schema<ITournament>({
@@ -102,6 +104,8 @@ const TournamentSchema = new Schema<ITournament>({
     },
   ],
   ForcedWinner: { type: Boolean, default: false },
+  PrizeTag: { Text: String, Color: String, Small: Boolean },
+  PrizeDelivered: { type: Boolean, default: false },
   Winners: [
     {
       nick: { type: String, required: true },
