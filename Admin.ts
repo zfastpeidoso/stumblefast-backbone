@@ -342,7 +342,14 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
         }
         Teams = Next;
       }
-      const RoundCount = Bracket ? Math.max(1, Math.ceil(Math.log2(Teams))) : ToInt(Input[I]?.rounds, 0);
+      // Bracket: o automático é log2(times); o admin pode pedir menos rodadas (nunca mais que o automático).
+      const AutoRounds = Math.max(1, Math.ceil(Math.log2(Teams)));
+      const WantedRounds = ToInt(Input[I]?.rounds, 0);
+      const RoundCount = Bracket
+        ? WantedRounds >= 1
+          ? Math.min(WantedRounds, AutoRounds)
+          : AutoRounds
+        : WantedRounds;
       if (RoundCount < 1) return Res.status(400).json({ message: `Etapa ${I + 1}: rodadas precisa ser 1 ou mais.` });
       Stages.push({ PhaseType: Bracket ? 2 : 3, IsPhase: !Bracket, RoundCount, MaxTeams: Teams });
     }
