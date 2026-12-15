@@ -10,6 +10,7 @@ import { GetAllPartyMembers } from "./Phase";
 import { CreateTournament } from "./Database";
 import { Emotes, Scenes, Regions } from "./Config";
 import { GeneratePrizepoolId } from "./Extensions";
+import { Announce } from "./Discord";
 
 // Página de administração: criar, listar e apagar torneios (substitui o antigo bot).
 // Fica em /admin e só aceita pedidos com o header x-admin-token igual ao ADMIN_TOKEN do .env.
@@ -48,28 +49,16 @@ function ToInt(Value: unknown, Default: number): number {
   return Number.isFinite(N) ? Math.floor(N) : Default;
 }
 
-// Converte um nome ("Punch") ou número ("8") em id de emote; qualquer outra coisa vira null.
-function EmoteId(Name: string): number | null {
-  const Trimmed = Name.trim();
-  if (!Trimmed) return null;
-  if (/^-?\d+$/.test(Trimmed)) return parseInt(Trimmed, 10);
-  const Table: any = Emotes;
-  if (typeof Table[Trimmed] === "number") return Table[Trimmed];
-  const Lower = Trimmed.toLowerCase();
-  if (Array.isArray(Table)) {
-    const I = Table.findIndex((N: unknown) => typeof N === "string" && N.toLowerCase() === Lower);
-    return I >= 0 ? I : null;
-  }
-  const Key = Object.keys(Table).find((K) => K.toLowerCase() === Lower && typeof Table[K] === "number");
-  return Key !== undefined ? Table[Key] : null;
-}
-
-// Aceita "Punch, Kick, 8" ou uma lista; só devolve números inteiros (o banco rejeita o resto).
-function ParseEmotes(Input: unknown): number[] {
-  const Items: unknown[] = Array.isArray(Input) ? Input : String(Input ?? "").split(",");
-  return Items
-    .map((I) => (typeof I === "number" ? I : EmoteId(String(I))))
-    .filter((Id): Id is number => Id !== null && Number.isInteger(Id));
+function ParseEmotes(Input: string): number[] {
+  return Input.split(",")
+    .map((E) => {
+      const Trimmed = E.trim();
+      const Id = Emotes[Trimmed as keyof typeof Emotes];
+      if (Id !== undefined) return Id as number;
+      const Parsed = parseInt(Trimmed);
+      return isNaN(Parsed) ? null : Parsed;
+    })
+    .filter((Id): Id is number => Id !== null);
 }
 
 App.get("/", (_Req, Res) => {
@@ -87,204 +76,6 @@ App.get("/options", (_Req, Res) => {
 const AdminImage =
   mongoose.models.AdminImage ||
   mongoose.model("AdminImage", new mongoose.Schema({ Type: String, Data: Buffer }));
-
-// Avisos do Discord: configure DISCORD_TOURNAMENT_WEBHOOK apenas nas variáveis do Render.
-// A URL secreta nunca é enviada ao navegador nem gravada no banco.
-const DiscordNotice =
-  mongoose.models.DiscordTournamentNotice ||
-  mongoose.model("DiscordTournamentNotice", new mongoose.Schema({
-    TournamentId: { type: String, unique: true, index: true },
-    MessageId: String,
-    MapNames: [String],
-    AllowedEmotes: String,
-    LastHash: String,
-    Done: { type: Boolean, default: false },
-  }, { timestamps: true }));
-
-const PingRoleId = "1567328258167677089";
-const WebhookPattern = /^https:\/\/(?:(?:ptb|canary)\.)?(?:discord|discordapp)\.com\/api\/webhooks\/\d+\/[\w-]+$/;
-
-// Aceita a URL mesmo com aspas, barra no final ou ?wait=true colados por engano no Render.
-function GetWebhook(): string | null {
-  const Url = String(process.env.DISCORD_TOURNAMENT_WEBHOOK || "")
-    .trim()
-    .replace(/^["']|["']$/g, "")
-    .split("?")[0]
-    .replace(/\/+$/, "");
-  return WebhookPattern.test(Url) ? Url : null;
-}
-
-const Sleep = (Ms: number) => new Promise((Resolve) => setTimeout(Resolve, Ms));
-
-const SpecialEmoteIds = [8, 124, 13, 123, 9, 85, 55, 122, 155, 156, 174, 217, 218, 234, 239, 240, 254];
-
-function AllowedSpecialEmotes(Preset: string, Disabled: number[]): string {
-  if (Preset === "-1") return "nenhum emote especial";
-  if (Preset === "-2") return "só soco (punch only)";
-  const Allowed = SpecialEmoteIds.filter((Id) => {
-    if (Preset === "banana") return Id === 55 || Id === 122;
-    return !Disabled.includes(Id);
-  });
-  return Allowed.length
-    ? Allowed.map((Id) => String((Emotes as any)[Id] || Id)).join(", ").slice(0, 1000)
-    : "nenhum emote especial";
-}
-
-// Evita que um nick com * _ ~ ` | > quebre a formatação do embed.
-const Plain = (S: string) => S.replace(/([\\*_~`|>])/g, "\\$1");
-
-function DiscordEmbed(T: any, Notice: any) {
-  const Start = new Date(T.StartTime);
-  const Unix = Math.floor(Start.getTime() / 1000);
-  const Canceled = T.Status === TournamentStatus.Canceled;
-  const Finished = T.Status === TournamentStatus.Finished;
-
-  const WinnerNames = (T.Winners || [])
-    .map((W: any) => String(W?.nick || "").trim())
-    .filter(Boolean)
-    .map(Plain);
-  const Winner = WinnerNames.length
-    ? WinnerNames.join(", ")
-    : Canceled ? "torneio cancelado" : Finished ? "sem vencedor" : "a definir";
-
-  const ColorText = String(T.TournamentColor || "#5865F2").replace("#", "");
-  const Color = /^[0-9A-Fa-f]{6}$/.test(ColorText) ? parseInt(ColorText, 16) : 0x5865F2;
-
-  const Maps = (Notice.MapNames || []).map((M: any) => String(M).trim()).filter(Boolean);
-
-  const Embed: any = {
-    title: String(T.TournamentName || "torneio").slice(0, 256),
-    color: Canceled ? 0x747F8D : Color,
-    fields: [
-      { name: "vagas", value: `${Number(T.CurrentInvites || 0)}/${Number(T.MaxInvites || 0)}`, inline: true },
-      { name: "mapa(s)", value: Plain(Maps.join(", ")).slice(0, 1024) || "Block Dash", inline: true },
-      // <t:...> o Discord mostra na hora local de cada pessoa (e :R vira "em 20 minutos").
-      { name: "horário", value: Number.isNaN(Unix) ? "não informado" : `<t:${Unix}:F>\n<t:${Unix}:R>`, inline: true },
-      { name: "emotes permitidos", value: String(Notice.AllowedEmotes || "não informado").slice(0, 1024), inline: false },
-      { name: "vencedor", value: Winner.slice(0, 1024), inline: false },
-    ],
-    footer: { text: `stumble fast tournaments • id ${T.TournamentId}` },
-  };
-
-  // O Discord recusa o embed inteiro se a imagem não for uma URL http(s) válida.
-  const Image = String(T.TournamentImage || "").trim();
-  if (/^https?:\/\/\S+$/i.test(Image) && Image.length <= 2048) Embed.image = { url: Image };
-  return Embed;
-}
-
-// Mesmo corpo no envio e na edição: o ping do cargo agora sai junto com a primeira mensagem.
-function NoticeBody(T: any, Notice: any) {
-  return {
-    content: `<@&${PingRoleId}>`,
-    embeds: [DiscordEmbed(T, Notice)],
-    allowed_mentions: { parse: [], roles: [PingRoleId] },
-  };
-}
-
-const BodyHash = (Body: unknown) => createHash("sha1").update(JSON.stringify(Body)).digest("hex");
-
-// Retorna false só quando o Discord pediu para esperar (429), para o ciclo parar e tentar de novo depois.
-async function UpdateDiscordNotice(TournamentId: string): Promise<boolean> {
-  const Webhook = GetWebhook();
-  if (!Webhook) return true;
-  const Notice: any = await DiscordNotice.findOne({ TournamentId });
-  if (!Notice?.MessageId || Notice.Done) return true;
-  const Url = `${Webhook}/messages/${Notice.MessageId}`;
-
-  const T: any = await Tournament.findOne({ TournamentId });
-  if (!T) {
-    // Torneio apagado: tira o aviso antigo do canal e para de sincronizar.
-    await fetch(Url, { method: "DELETE" }).catch(() => {});
-    Notice.Done = true;
-    await Notice.save();
-    return true;
-  }
-
-  const Body = NoticeBody(T, Notice);
-  const Hash = BodyHash(Body);
-
-  // Só edita quando algo mudou, para não estourar o limite do webhook.
-  if (Notice.LastHash !== Hash) {
-    const Result = await fetch(Url, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Body),
-    });
-    if (Result.status === 429) return false;
-    if (Result.status === 404) {
-      Notice.Done = true; // mensagem apagada no Discord
-      await Notice.save();
-      return true;
-    }
-    if (!Result.ok) {
-      console.error("discord tournament update error:", Result.status, await Result.text());
-      return true;
-    }
-    Notice.LastHash = Hash;
-    await Sleep(600);
-  }
-
-  if (T.Status === TournamentStatus.Finished || T.Status === TournamentStatus.Canceled) Notice.Done = true;
-  if (Notice.isModified()) await Notice.save();
-  return true;
-}
-
-async function CreateDiscordNotice(TournamentId: string, MapNames: string[], AllowedEmotes: string) {
-  const Webhook = GetWebhook();
-  if (!Webhook) {
-    console.warn("DISCORD_TOURNAMENT_WEBHOOK ausente ou inválido: aviso do torneio não enviado.");
-    return;
-  }
-  try {
-    const T: any = await Tournament.findOne({ TournamentId });
-    if (!T) return;
-    const Notice: any = await DiscordNotice.findOneAndUpdate(
-      { TournamentId },
-      { $set: { MapNames, AllowedEmotes, Done: false } },
-      { upsert: true, new: true }
-    );
-    const Body = NoticeBody(T, Notice);
-    const Result = await fetch(`${Webhook}?wait=true`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Body),
-    });
-    if (!Result.ok) {
-      console.error("discord tournament create error:", Result.status, await Result.text());
-      return;
-    }
-    const Message = await Result.json() as any;
-    if (Message?.id) {
-      Notice.MessageId = String(Message.id);
-      Notice.LastHash = BodyHash(Body);
-      await Notice.save();
-    }
-  } catch (Err) {
-    console.error("discord tournament notice error:", Err);
-  }
-}
-
-// Atualiza vagas e vencedor no mesmo embed, sem criar mensagens repetidas.
-// Torneios encerrados/apagados saem da fila (Done), então o limite de 100 não trava os novos.
-let DiscordSyncBusy = false;
-setInterval(async () => {
-  if (DiscordSyncBusy || !GetWebhook()) return;
-  DiscordSyncBusy = true;
-  try {
-    const Notices: any[] = await DiscordNotice
-      .find({ MessageId: { $exists: true, $ne: "" }, Done: { $ne: true } })
-      .sort({ createdAt: -1 })
-      .limit(100);
-    for (const Notice of Notices) {
-      if (!(await UpdateDiscordNotice(String(Notice.TournamentId)))) break;
-    }
-  } catch (Err) {
-    console.error("discord tournament sync error:", Err);
-  } finally {
-    DiscordSyncBusy = false;
-  }
-}, 30000);
-
 
 App.post("/upload", Limiter, Auth, async (Req: Request, Res: Response) => {
   try {
@@ -370,7 +161,7 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
     if (Preset === "-1" || Preset === "-2") {
       DisabledEmotes = [parseInt(Preset)];
     } else if (B.disabledEmotes) {
-      DisabledEmotes = ParseEmotes(B.disabledEmotes);
+      DisabledEmotes = ParseEmotes(String(B.disabledEmotes));
     }
 
     const PrizeText = String(B.prizeText || "").replace(/[<>]/g, "").trim().slice(0, 16);
@@ -416,8 +207,7 @@ App.post("/create", Limiter, Auth, async (Req: Request, Res: Response) => {
       );
     }
 
-    const EmoteSummary = AllowedSpecialEmotes(Preset, DisabledEmotes);
-    await CreateDiscordNotice(Id, MapsInput.length ? MapsInput : ["Block Dash"], EmoteSummary);
+    void Announce(Id);
 
     Res.json({ ok: true, id: Id, name: Name });
   } catch (Err) {
@@ -491,7 +281,6 @@ App.post("/winner", Limiter, Auth, async (Req: Request, Res: Response) => {
     await BackboneUser.updateMany({ UserId: { $in: Ids }, [Key]: { $exists: true } }, { $set: { [`${Key}.FinalPlace`]: 1 } });
     await BackboneUser.updateMany({ UserId: { $in: Ids } }, { $inc: { TournamentsWon: 1 } });
 
-    await UpdateDiscordNotice(Id);
     Res.json({ ok: true, winners: Winners.map((W) => W.nick) });
   } catch (Err) {
     console.error("admin winner error:", Err);
