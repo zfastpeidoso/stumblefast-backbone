@@ -22,6 +22,16 @@ const STATUS: Record<number, string> = {
   5: "Rodando",
 };
 
+let LastError = "";
+let LastOk = "";
+
+// Guarda o último erro, sem deixar a URL do webhook aparecer.
+function Fail(Text: string) {
+  const Url = Webhook();
+  LastError = `${new Date().toISOString()} ${Url ? Text.split(Url).join("<webhook>") : Text}`;
+  console.error(`discord: ${LastError}`);
+}
+
 function Webhook(): string {
   return (process.env.DISCORD_WEBHOOK_URL || "").trim().replace(/^["']|["']$/g, "").replace(/\/+$/, "");
 }
@@ -100,17 +110,18 @@ function HashOf(Body: string): string {
 
 async function Send(Method: string, Url: string, Body?: string) {
   const Res = await fetch(Url, { method: Method, headers: { "Content-Type": "application/json" }, body: Body });
-  if (!Res.ok) console.error(`discord ${Method} falhou: ${Res.status} ${await Res.text()}`);
+  if (!Res.ok) Fail(`${Method} falhou: ${Res.status} ${await Res.text()}`);
+  else LastOk = `${new Date().toISOString()} ${Method}`;
   return Res;
 }
 
 export async function Announce(TournamentId: string) {
   try {
     const Url = Webhook();
-    if (!Url) return console.error("discord: DISCORD_WEBHOOK_URL não está configurado.");
+    if (!Url) return Fail("DISCORD_WEBHOOK_URL não está configurado.");
 
     const T = await Tournament.findOne({ TournamentId }).lean();
-    if (!T) return;
+    if (!T) return Fail(`torneio ${TournamentId} não encontrado no banco.`);
 
     const Body = BuildBody(T);
     const Res = await Send("POST", `${Url}?wait=true`, Body);
@@ -120,8 +131,31 @@ export async function Announce(TournamentId: string) {
     await AdminAnnounce.create({ TournamentId, MessageId: Message.id, Hash: HashOf(Body), Done: false });
     console.log(`discord: torneio ${TournamentId} anunciado.`);
   } catch (Err) {
-    console.error("discord announce error:", Err);
+    Fail(`erro ao anunciar: ${String(Err)}`);
   }
+}
+
+// Não posta nada: só confere a configuração e se o webhook existe.
+export async function Diagnose() {
+  const Url = Webhook();
+  let Test = "não testado";
+  if (Url) {
+    try {
+      const Res = await fetch(Url);
+      const Data: any = await Res.json().catch(() => ({}));
+      Test = Res.ok ? `webhook válido, canal ${Data.channel_id}` : `webhook recusado: ${Res.status}`;
+    } catch (Err) {
+      Test = `falha ao acessar o webhook: ${String(Err).split(Url).join("<webhook>")}`;
+    }
+  }
+  return {
+    codigoNovo: true,
+    variavelConfigurada: Boolean(Url),
+    teste: Test,
+    anunciados: await AdminAnnounce.countDocuments(),
+    ultimoSucesso: LastOk || "nenhum desde que o servidor ligou",
+    ultimoErro: LastError || "nenhum desde que o servidor ligou",
+  };
 }
 
 let Busy = false;
@@ -154,7 +188,7 @@ async function Sync() {
       await A.save();
     }
   } catch (Err) {
-    console.error("discord sync error:", Err);
+    Fail(`erro ao atualizar: ${String(Err)}`);
   } finally {
     Busy = false;
   }

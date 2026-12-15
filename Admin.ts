@@ -10,7 +10,7 @@ import { GetAllPartyMembers } from "./Phase";
 import { CreateTournament } from "./Database";
 import { Emotes, Scenes, Regions } from "./Config";
 import { GeneratePrizepoolId } from "./Extensions";
-import { Announce } from "./Discord";
+import { Announce, Diagnose } from "./Discord";
 
 // Página de administração: criar, listar e apagar torneios (substitui o antigo bot).
 // Fica em /admin e só aceita pedidos com o header x-admin-token igual ao ADMIN_TOKEN do .env.
@@ -63,6 +63,15 @@ function ParseEmotes(Input: string): number[] {
 
 App.get("/", (_Req, Res) => {
   Res.type("html").send(PAGE);
+});
+
+App.get("/discord", Limiter, async (_Req, Res) => {
+  try {
+    Res.json(await Diagnose());
+  } catch (Err) {
+    console.error("admin discord error:", Err);
+    Res.status(500).json({ message: "Erro no diagnóstico." });
+  }
 });
 
 App.get("/options", (_Req, Res) => {
