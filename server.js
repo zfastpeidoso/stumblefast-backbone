@@ -1105,7 +1105,7 @@ async function handle(req, res) {
   if (p.startsWith('/api/v1/') || p.startsWith('/api/v2/')) {
     const route = p.slice('/api/vN/'.length);
     const gid = req.headers['backbone_app_id'] || req.headers['x-game-id'] || q.gameId;
-    if (gid && gid !== GAME_ID) return fail(res, 403, 'Invalid gameId.', 3);
+    if (gid && gid !== GAME_ID) console.log('[gameId] recebido: ' + String(gid).slice(0, 80));
 
     if (route === 'ping') return send(res, 200, { ok: true, game: GAME_ID, time: new Date().toISOString() });
 
